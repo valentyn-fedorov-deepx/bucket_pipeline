@@ -1,0 +1,33 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# IDE
+.idea/
+.vscode/
+*.swp
+
+# Model weights
+*.pt
+*.pth
+*.onnx
+
+# Large data / outputs
+step_by_step_outputs/
+step_by_step_outputs_8_points/
+depth_locked_transfer_outputs/
+depth_locked_transfer_outputs_all_frames_detailed_new_data/
+bucket_reconstruction_from_scratch_outputs/
+pipeline_bucket_full_ops_outputs/
+gpx_alignment_outputs/
+
+# Generated images
+*.png
+*.mp4
+*.npy
+
+# OS
+Thumbs.db
+.DS_Store
