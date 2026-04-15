@@ -1171,6 +1171,162 @@ def build_camera_matrix(
     )
 
 
+def _validate_pnp_depth_order(rvec: np.ndarray, tvec: np.ndarray) -> bool:
+    """
+    Validate that a PnP solution places bottom model points
+    further from the camera than top model points (larger Z in camera frame).
+
+    For a bucket viewed from the operator / drone, the top rim is always
+    closer to the camera than the bottom.  If the solution violates this,
+    PnP picked the wrong coplanar ambiguity.
+    """
+    R, _ = cv2.Rodrigues(rvec)
+    t = tvec.reshape(3)
+
+    top_model = np.array(
+        [BUCKET_MODEL_POINTS_3D[k] for k in TOP_IDS], dtype=np.float64
+    )
+    bot_model = np.array(
+        [BUCKET_MODEL_POINTS_3D[k] for k in BOTTOM_IDS], dtype=np.float64
+    )
+
+    top_cam_z = float(np.mean((R @ top_model.T).T[:, 2] + t[2]))
+    bot_cam_z = float(np.mean((R @ bot_model.T).T[:, 2] + t[2]))
+
+    # Both must be in front of camera AND bottom must be further away
+    return top_cam_z > 0 and bot_cam_z > top_cam_z
+
+
+def _score_pnp_solution(
+    rvec: np.ndarray,
+    tvec: np.ndarray,
+    camera_matrix: np.ndarray,
+    dist_coeffs: np.ndarray,
+    points_norm: Dict[int, np.ndarray],
+    w: int,
+    h: int,
+) -> float:
+    """
+    Score a PnP solution (lower = better).
+
+    Checks:
+    1. Depth order (bottom further from camera than top) — hard reject.
+    2. Bottom contraction — bottom quad should be smaller than / similar to
+       top quad (perspective: further objects appear smaller).
+    3. Bottom centroid proximity — bottom centroid should be near top centroid,
+       not far outside the top quad.
+
+    Returns ``float('inf')`` for invalid solutions.
+    """
+    if not _validate_pnp_depth_order(rvec, tvec):
+        return float("inf")
+
+    # Project all model points into the image
+    all_ids = sorted(BUCKET_MODEL_POINTS_3D.keys())
+    all_obj = np.array(
+        [BUCKET_MODEL_POINTS_3D[i] for i in all_ids], dtype=np.float32
+    )
+    proj, _ = cv2.projectPoints(all_obj, rvec, tvec, camera_matrix, dist_coeffs)
+    proj = proj.reshape(-1, 2)
+
+    # Top centroid and mean radius (from input)
+    top_arr = np.array([points_norm[k] for k in TOP_IDS if k in points_norm])
+    top_cent = top_arr.mean(axis=0)
+    mean_top_r = float(np.mean(np.linalg.norm(top_arr - top_cent, axis=1)))
+
+    # Bottom from projection (normalised)
+    bot_pts = []
+    for idx, kid in enumerate(all_ids):
+        if kid in set(BOTTOM_IDS):
+            p = proj[idx]
+            bot_pts.append(np.array([p[0] / max(w - 1, 1), p[1] / max(h - 1, 1)]))
+    if not bot_pts:
+        return float("inf")
+
+    bot_arr = np.array(bot_pts)
+    mean_bot_r = float(np.mean(np.linalg.norm(bot_arr - top_cent, axis=1)))
+
+    # Contraction ratio: < 1 means bottom is smaller (correct perspective)
+    contraction = mean_bot_r / max(mean_top_r, 1e-6)
+
+    # Centroid distance
+    bot_cent = bot_arr.mean(axis=0)
+    cent_dist = float(np.linalg.norm(bot_cent - top_cent))
+
+    # Score: penalise expansion (contraction > 1) and large centroid drift
+    score = max(contraction - 1.0, 0.0) * 5.0 + cent_dist
+    return score
+
+
+def _find_valid_pnp_solution(
+    obj_pts: np.ndarray,
+    img_pts_px: np.ndarray,
+    camera_matrix: np.ndarray,
+    dist_coeffs: np.ndarray,
+    points_norm: Dict[int, np.ndarray],
+    w: int,
+    h: int,
+) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+    """
+    Try multiple PnP solvers (including IPPE for coplanar points)
+    and return the solution with the best geometric score.
+    Returns (rvec, tvec) or (None, None).
+    """
+    flags_to_try: List[int] = []
+    if hasattr(cv2, "SOLVEPNP_IPPE"):
+        flags_to_try.append(cv2.SOLVEPNP_IPPE)
+    if hasattr(cv2, "SOLVEPNP_SQPNP"):
+        flags_to_try.append(cv2.SOLVEPNP_SQPNP)
+    flags_to_try.extend([cv2.SOLVEPNP_EPNP, cv2.SOLVEPNP_ITERATIVE])
+
+    use_generic = hasattr(cv2, "solvePnPGeneric")
+
+    best_rv: Optional[np.ndarray] = None
+    best_tv: Optional[np.ndarray] = None
+    best_score = float("inf")
+
+    for flag in flags_to_try:
+        try:
+            if use_generic:
+                n_sol, rvecs, tvecs, _ = cv2.solvePnPGeneric(
+                    objectPoints=obj_pts,
+                    imagePoints=img_pts_px,
+                    cameraMatrix=camera_matrix,
+                    distCoeffs=dist_coeffs,
+                    flags=flag,
+                )
+                for i in range(n_sol):
+                    s = _score_pnp_solution(
+                        rvecs[i], tvecs[i], camera_matrix, dist_coeffs,
+                        points_norm, w, h,
+                    )
+                    if s < best_score:
+                        best_score = s
+                        best_rv, best_tv = rvecs[i], tvecs[i]
+            else:
+                ok, rv, tv = cv2.solvePnP(
+                    objectPoints=obj_pts,
+                    imagePoints=img_pts_px,
+                    cameraMatrix=camera_matrix,
+                    distCoeffs=dist_coeffs,
+                    flags=flag,
+                )
+                if ok:
+                    s = _score_pnp_solution(
+                        rv, tv, camera_matrix, dist_coeffs,
+                        points_norm, w, h,
+                    )
+                    if s < best_score:
+                        best_score = s
+                        best_rv, best_tv = rv, tv
+        except Exception:
+            continue
+
+    if best_score == float("inf"):
+        return None, None
+    return best_rv, best_tv
+
+
 def _solve_pnp_pose(
     obj_pts: np.ndarray,
     img_pts_px: np.ndarray,
@@ -1264,14 +1420,16 @@ def infer_missing_points_pnp(
 
     obj = np.array([BUCKET_MODEL_POINTS_3D[i] for i in ids], dtype=np.float32)
     dist = np.zeros((4, 1), dtype=np.float32)
-    success, rvec, tvec = _solve_pnp_pose(
-        obj_pts=obj,
-        img_pts_px=img,
-        camera_matrix=k,
-        dist_coeffs=dist,
-        img_diag=img_diag,
+
+    pw = w if use_pixel_space else 1
+    ph = h if use_pixel_space else 1
+
+    # --- Find the best PnP solution across multiple solvers ---
+    rvec, tvec = _find_valid_pnp_solution(
+        obj, img, k, dist, points_in, pw, ph,
     )
-    if not success or rvec is None or tvec is None:
+    if rvec is None or tvec is None:
+        # All solvers failed geometric validation — fall back
         return None
 
     all_ids = sorted(BUCKET_MODEL_POINTS_3D.keys())
@@ -1319,14 +1477,11 @@ def infer_bottom_from_pnp(
     img_pts_px = np.array([norm_to_px(pose_all[kid], w, h) for kid in top_ids_present], dtype=np.float32)
     dist = np.zeros((4, 1), dtype=np.float32)
 
-    success, rvec, tvec = _solve_pnp_pose(
-        obj_pts=obj_pts,
-        img_pts_px=img_pts_px,
-        camera_matrix=k,
-        dist_coeffs=dist,
-        img_diag=float(math.hypot(w, h)),
+    # --- Find best PnP solution (depth order + contraction check) ---
+    rvec, tvec = _find_valid_pnp_solution(
+        obj_pts, img_pts_px, k, dist, pose_all, w, h,
     )
-    if not success or rvec is None or tvec is None:
+    if rvec is None or tvec is None:
         return None
 
     all_obj = np.array([BUCKET_MODEL_POINTS_3D[kid] for kid in BOTTOM_IDS], dtype=np.float32)
@@ -1341,6 +1496,54 @@ def infer_bottom_from_pnp(
         yn = float(np.clip(px[1] / max(float(h - 1), 1.0), 0.0, 1.0))
         result[bid] = np.array([xn, yn], dtype=np.float32)
     return result if result else None
+
+
+def _infer_bottom_from_top_geometry(
+    points: Dict[int, np.ndarray],
+) -> Dict[int, np.ndarray]:
+    """
+    Last-resort fallback: estimate bottom keypoint positions from the top
+    quad using perspective contraction.
+
+    When PnP is invalid (flipped) and the heuristic has no top-bottom
+    pairs to work from, this places bottom points by contracting the top
+    quad toward its centroid.  The contraction factor is derived from the
+    foreshortening already visible in the top quad.
+    """
+    if not all(k in points for k in TOP_IDS):
+        return points
+
+    result = {k: v.copy() for k, v in points.items()}
+
+    # TOP_IDS = [2(TLF), 0(TRF), 1(TRC), 3(TLC)]
+    p_tlf = points[2]
+    p_trf = points[0]
+    p_trc = points[1]
+    p_tlc = points[3]
+
+    centroid = np.array([p_tlf, p_trf, p_trc, p_tlc]).mean(axis=0)
+
+    far_width = float(np.linalg.norm(p_trf - p_tlf))
+    close_width = float(np.linalg.norm(p_trc - p_tlc))
+
+    # Foreshortening visible in the top quad
+    if max(far_width, close_width) > 1e-6:
+        foreshorten = min(far_width, close_width) / max(far_width, close_width)
+    else:
+        foreshorten = 0.85
+
+    # Bottom is further from camera → appears even more contracted
+    # Contraction = foreshorten² is a reasonable perspective estimate
+    contraction = foreshorten * foreshorten
+    contraction = float(np.clip(contraction, 0.3, 0.95))
+
+    for tid, bid in PAIR_TOP_TO_BOTTOM.items():
+        if bid not in result:
+            top_pt = result[tid]
+            bottom_pt = centroid + contraction * (top_pt - centroid)
+            result[bid] = np.clip(bottom_pt, 0.0, 1.0).astype(np.float32)
+
+    return result
 
 
 def infer_missing_points(
@@ -1359,11 +1562,17 @@ def infer_missing_points(
         pnp_fov_deg=pnp_fov_deg,
         pnp_focal_scale=pnp_focal_scale,
     )
-    if points_pnp is None:
-        return infer_missing_points_heuristic(points_in)
-    if len(points_pnp) < 8:
-        return infer_missing_points_heuristic(points_pnp)
-    return points_pnp
+    if points_pnp is not None and len(points_pnp) >= 8:
+        return points_pnp
+
+    # Heuristic needs at least one top-bottom pair
+    base = points_pnp if points_pnp is not None else points_in
+    heuristic = infer_missing_points_heuristic(base)
+    if len(heuristic) >= 8:
+        return heuristic
+
+    # Geometric fallback: estimate bottom from top quad perspective
+    return _infer_bottom_from_top_geometry(heuristic)
 
 
 def dist2d(p1: np.ndarray, p2: np.ndarray) -> float:
