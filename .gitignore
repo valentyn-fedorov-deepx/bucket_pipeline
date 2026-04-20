@@ -22,6 +22,39 @@ depth_locked_transfer_outputs_all_frames_detailed_new_data/
 bucket_reconstruction_from_scratch_outputs/
 pipeline_bucket_full_ops_outputs/
 gpx_alignment_outputs/
+paint_onto_skeleton_outputs/
+production_validation/
+val_data/
+val_results/
+validation_out*/
+validation_da2*/
+validation_clahe/
+validation_fixed_cam/
+test_*_out*/
+final_validation/
+da2_test/
+da2_empty_test/
+preprocess_test/
+inject_cache/
+sweep_cache/
+diag_partial/
+diagnose_716/
+
+# Claude Code worktree infra
+.claude/
+
+# Ad-hoc diagnostic / debug scripts
+_diag_*.py
+_test_*.py
+_sweep_*.py
+_build_*.py
+_execute_*.py
+_patch*.py
+_update_*.py
+_run_*.py
+_show_*.py
+_analyze_*.py
+_preprocess_*.py
 
 # Generated images
 *.png
